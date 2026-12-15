@@ -3,6 +3,8 @@ package bchain
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"sync"
 	"time"
 
 	"github.com/golang/glog"
@@ -18,12 +20,13 @@ type SubscriptionTopics struct {
 
 // MQ is message queue listener handle
 type MQ struct {
-	context   *zmq.Context
-	socket    *zmq.Socket
-	isRunning bool
-	finished  chan error
-	binding   string
-	subs      SubscriptionTopics
+	context  *zmq.Context
+	socket   *zmq.Socket
+	stopOnce sync.Once
+	stopped  chan struct{}
+	finished chan struct{}
+	closeErr error
+	subs     SubscriptionTopics
 }
 
 type CurveConfig struct {
@@ -100,7 +103,10 @@ func NewMQ(binding string, curve *CurveConfig, callback func(NotificationType), 
 		return nil, err
 	}
 	glog.Info("MQ listening to ", binding)
-	mq := &MQ{context, socket, true, make(chan error), binding, subs}
+	mq := &MQ{
+		context: context, socket: socket, subs: subs,
+		stopped: make(chan struct{}), finished: make(chan struct{}),
+	}
 	go mq.run(callback)
 	return mq, nil
 }
@@ -110,11 +116,12 @@ func (mq *MQ) run(callback func(NotificationType)) {
 		if r := recover(); r != nil {
 			glog.Error("MQ loop recovered from ", r)
 		}
-		mq.isRunning = false
+		// Only the receiver may touch the socket once the loop starts.
+		mq.closeErr = mq.socket.Close()
+		close(mq.stopped)
+		mq.stop()
 		glog.Info("MQ loop terminated")
-		mq.finished <- nil
 	}()
-	mq.isRunning = true
 	repeatedError := false
 	for {
 		msg, err := mq.socket.RecvMessageBytes(0)
@@ -158,47 +165,26 @@ func (mq *MQ) run(callback func(NotificationType)) {
 	}
 }
 
-// Shutdown stops listening to the ZeroMQ and closes the connection
-func (mq *MQ) Shutdown(ctx context.Context) error {
-	glog.Info("MQ server shutdown")
-	if mq.isRunning {
+// Term wakes a blocked receive with ETERM and waits for the receiver
+// to close its socket. Run it once, independently of callers' deadlines.
+func (mq *MQ) stop() {
+	mq.stopOnce.Do(func() {
 		go func() {
-			// if errors in the closing sequence, let it close ungracefully
-			if mq.subs.BlockSubscribe != "" {
-				if err := mq.socket.SetUnsubscribe(mq.subs.BlockSubscribe); err != nil {
-					mq.finished <- err
-					return
-				}
-			}
-			if mq.subs.TxSubscribe != "" {
-				if err := mq.socket.SetUnsubscribe(mq.subs.TxSubscribe); err != nil {
-					mq.finished <- err
-					return
-				}
-			}
-			if err := mq.socket.Unbind(mq.binding); err != nil {
-				mq.finished <- err
-				return
-			}
-			if err := mq.socket.Close(); err != nil {
-				mq.finished <- err
-				return
-			}
-			if err := mq.context.Term(); err != nil {
-				mq.finished <- err
-				return
-			}
+			err := mq.context.Term()
+			<-mq.stopped
+			mq.closeErr = errors.Join(mq.closeErr, err)
+			close(mq.finished)
 		}()
-		var err error
-		select {
-		case <-ctx.Done():
-			err = ctx.Err()
-		case err = <-mq.finished:
-		}
-		if err != nil {
-			return err
-		}
+	})
+}
+
+// Shutdown stops listening to ZeroMQ and waits for the connection to close.
+func (mq *MQ) Shutdown(ctx context.Context) error {
+	mq.stop()
+	select {
+	case <-mq.finished:
+		return mq.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	glog.Info("MQ server shutdown finished")
-	return nil
 }
